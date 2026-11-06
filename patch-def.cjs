@@ -31,12 +31,19 @@ const MARKER = '/* dsh-tray-restart */';
  */
 const NEW_KEY = 'restartTrayApplication';
 
-/** 1+2. Add the new label to each shipped dictionary, next to its siblings. */
+/**
+ * 1+2. Add the new label to each shipped dictionary, next to its siblings.
+ *
+ * The indentation below is only the *preferred* form. Bundlers have re-indented
+ * a whole dictionary before (0.2.2-rc.1 ships `zh` at two tabs while `en` stays
+ * at one), so `index.js` falls back to an indentation-insensitive match when a
+ * verbatim anchor hits zero times — see `resolveAnchors()` there.
+ */
 const LOCALE_PATCHES = [
   {
     id: 'zh',
-    before: '\tquitApplication: "退出 DeepSeek Harness",\n\topenApplication: "打开 DeepSeek Harness",\n\tquit: "退出",',
-    after: '\tquitApplication: "退出 DeepSeek Harness",\n\topenApplication: "打开 DeepSeek Harness",\n\trestartTrayApplication: "重启 DeepSeek Harness",\n\tquit: "退出",',
+    before: '\t\tquitApplication: "退出 DeepSeek Harness",\n\t\topenApplication: "打开 DeepSeek Harness",\n\t\tquit: "退出",',
+    after: '\t\tquitApplication: "退出 DeepSeek Harness",\n\t\topenApplication: "打开 DeepSeek Harness",\n\t\trestartTrayApplication: "重启 DeepSeek Harness",\n\t\tquit: "退出",',
   },
   {
     id: 'en',

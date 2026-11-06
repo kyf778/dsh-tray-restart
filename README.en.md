@@ -114,6 +114,10 @@ This modifies a binary bundle in the app's install directory, so it takes these 
 - **Anchors must be unique.** Each of the four match strings may appear exactly once; if any
   one fails to match, the script aborts immediately and **writes nothing**. If a DSH upgrade
   changes that code, the script refuses to run rather than corrupting the file.
+- **Re-indentation is not a change.** A match string is tried verbatim first; when that misses,
+  the same block is retried with leading whitespace ignored — the bundler does re-indent whole
+  dictionaries between releases (0.2.2-rc.1 moved `zh` from one tab to two). Only when the
+  retry also finds no single place does the script give up.
 - **Recompute integrity.** Every file in the asar carries an `integrity` record, recomputed
   after patching.
 - **Idempotent.** An already-patched file is reported as such instead of being patched twice.
@@ -122,6 +126,7 @@ Verified on:
 
 | DeepSeek Harness | Result |
 | --- | --- |
+| **0.2.2-rc.1** | the `zh` dictionary now sits at two tabs (the `en` one still at one); the patch gained an indentation-insensitive fallback for this, all four anchors match exactly once, full suite passes |
 | **0.2.1-rc.5** | all four anchors match exactly once; full suite passes (the tray code in `lib/main.js` is unchanged since rc.3) |
 | **0.2.1-rc.3** | all four anchors match exactly once; full suite passes |
 | **0.2.0-rc.2** (app version 44.0.0, `dshBuildCommit` `04f392c`) | the original development target |
@@ -148,12 +153,13 @@ node test/run-tests.cjs
 ```
 
 The tests all run against a **copy** of `app.asar` in a temp directory and never touch your
-installed app. They cover 56 checks: header byte round-trip, the Pickle alignment invariant,
+installed app. They cover 63 checks: header byte round-trip, the Pickle alignment invariant,
 per-file hash comparison before and after patching, integrity, syntax, tray menu behaviour
 (including the race guard that ignores clicks while shutting down), idempotency,
-byte-identical restore, safe abort on anchor mismatch, and the version-stamped backup
+byte-identical restore, safe abort on anchor mismatch, the version-stamped backup
 (cross-version restore refused, stale backup rebuilt, damaged backup refused, a legacy
-unversioned backup accepted only when it is byte-identical to the asar).
+unversioned backup accepted only when it is byte-identical to the asar), and patching a build
+whose dictionary was re-indented.
 
 If `app.asar` isn't found, it prints SKIP rather than failing.
 

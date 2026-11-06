@@ -239,6 +239,48 @@ log('\n[11] version-stamped backup');
   assert('metadata is backfilled', fs.existsSync(metaPath));
 }
 
+// ── 12. indentation drift ────────────────────────────────────────────────────
+// The bundler has re-indented a whole dictionary between releases before
+// (0.2.2-rc.1 moved `zh` from one tab to two), which silently broke the
+// verbatim anchor. The patch must fall back to an indentation-insensitive match
+// instead of declaring the build unsupported.
+log('\n[12] indentation drift');
+{
+  const t = path.join(tmp, 'indented.asar');
+  fs.copyFileSync(original, t);
+  const ZH = [
+    'quitApplication: "退出 DeepSeek Harness",',
+    'openApplication: "打开 DeepSeek Harness",',
+    'quit: "退出",',
+  ].map((l) => '\t\t' + l).join('\n');
+  rewrite(t, (header, entries, contents) => {
+    const hit = entries.find((e) => e.path === 'lib/main.js');
+    const src = contents.get(hit.node).toString('utf8');
+    if (src.split(ZH).length !== 2) throw new Error('zh dictionary anchor is not unique');
+    const deeper = ZH.split('\n').map((l) => '\t\t' + l).join('\n');
+    contents.set(hit.node, Buffer.from(src.replace(ZH, deeper), 'utf8'));
+  });
+
+  assert('a re-indented build is still patchable', /state\s*:\s*absent/.test(runCli(t, 'status').stdout));
+  const r = runCli(t, 'apply');
+  assert('apply succeeds', r.status === 0, r.stderr);
+  assert('it reports the loose fallback', /matching it loosely/.test(r.stdout), r.stdout);
+  assert('state=applied afterwards', /state\s*:\s*applied/.test(runCli(t, 'status').stdout));
+
+  const out = readEntryText(t, 'lib/main.js');
+  assert('inserted zh key follows the block indentation',
+    out.includes('\t\t\t\trestartTrayApplication: "重启 DeepSeek Harness",'));
+  assert('inserted en key keeps its own indentation',
+    out.includes('\trestartTrayApplication: "Restart DeepSeek Harness",'));
+  assert('the key was added once per dictionary',
+    (out.match(/restartTrayApplication:/g) || []).length === 2);
+
+  behaviour.results.length = 0;
+  behaviour.run(t);
+  const failed = behaviour.results.filter((x) => !x.ok);
+  assert('tray behaviour is unchanged', failed.length === 0, JSON.stringify(failed));
+}
+
 // ── cleanup ──────────────────────────────────────────────────────────────────
 fs.rmSync(tmp, { recursive: true, force: true });
 

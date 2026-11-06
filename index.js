@@ -179,13 +179,81 @@ function ensureBackup(asar, appVersion) {
   return backup;
 }
 
+const leadingWs = (s) => /^[ \t]*/.exec(s)[0];
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** Non-overlapping literal occurrences of `needle` in `src`. */
+function countOccurrences(src, needle) {
+  let i = 0, c = 0;
+  while ((i = src.indexOf(needle, i)) >= 0) { c++; i++; }
+  return c;
+}
+
+/**
+ * A regex that matches `text` while tolerating any leading whitespace on each
+ * line, capturing the indentation of the first one.
+ *
+ * The anchors are exact on purpose: a bundle that reorders or renames anything
+ * must abort rather than get patched in the wrong place. But indentation is not
+ * semantic, and the bundler does change it between releases — 0.2.2-rc.1 ships
+ * the whole `zh` dictionary at two tabs instead of one — so a verbatim anchor
+ * that misses is retried with this looser matcher.
+ */
+function looseRegex(text) {
+  const body = text.split('\n').map((line, i) => {
+    const rest = line.slice(leadingWs(line).length);
+    return (i === 0 ? '^([ \\t]*)' : '^[ \\t]*') + escapeRe(rest);
+  }).join('\n');
+  return new RegExp(body, 'm');
+}
+
+function looseCount(src, text) {
+  const re = new RegExp(looseRegex(text).source, 'mg');
+  const hit = src.match(re);
+  return hit ? hit.length : 0;
+}
+
+/**
+ * Resolve every edit against `src`: prefer the verbatim anchor, fall back to
+ * the indentation-insensitive one. Each result reports `count` — the number of
+ * places it can be applied — and `how`: 'exact', 'loose' or 'none'.
+ *
+ * For a loose match the concrete `before` is the text actually found and
+ * `after` is re-indented to match it, so the inserted lines line up with the
+ * block they join.
+ */
+function resolveAnchors(src) {
+  return EDITS.map(([id, before, after]) => {
+    const exact = countOccurrences(src, before);
+    if (exact > 0) return { id, before, after, how: 'exact', count: exact };
+
+    const times = looseCount(src, before);
+    if (times !== 1) return { id, before, after, how: 'none', count: 0 };
+
+    const found = looseRegex(before).exec(src);
+    if (!found) return { id, before, after, how: 'none', count: 0 };
+    const ind = found[1];
+    const from = leadingWs(after);
+    const reindented = ind === from
+      ? after
+      : after.split('\n')
+        .map((l) => (l.startsWith(from) ? ind + l.slice(from.length) : l))
+        .join('\n');
+    return { id, before: found[0], after: reindented, how: 'loose', count: 1 };
+  });
+}
+
 /**
  * 'applied' — every patched fragment is present.
  * 'absent'  — no trace of the patch.
  * 'partial' — marker present but incomplete: refuse to touch it.
+ *
+ * The "applied" probe ignores indentation for the same reason the anchors do:
+ * an already-patched build whose surrounding block got re-indented is patched,
+ * not broken.
  */
 function detect(src) {
-  if (EDITS.every(([, , after]) => src.includes(after))) return 'applied';
+  if (EDITS.every(([, , after]) => looseCount(src, after) >= 1)) return 'applied';
   return src.includes(MARKER) ? 'partial' : 'absent';
 }
 
@@ -211,20 +279,20 @@ function apply() {
     process.exit(1);
   }
 
-  // Every anchor must appear exactly once, or the edit is unsafe.
-  for (const [id, before] of EDITS) {
-    let i = 0, c = 0;
-    while ((i = src.indexOf(before, i)) >= 0) { c++; i++; }
-    if (c !== 1) {
-      console.error(`Anchor "${id}" occurs ${c} times (expected 1). The app version may differ; aborting.`);
+  // Every anchor must apply in exactly one place, or the edit is unsafe.
+  const anchors = resolveAnchors(src);
+  for (const a of anchors) {
+    if (a.count !== 1) {
+      console.error(`Anchor "${a.id}" occurs ${a.count} times (expected 1). The app version may differ; aborting.`);
       process.exit(1);
     }
+    if (a.how === 'loose') console.log(`Anchor "${a.id}": indentation differs from the recorded form; matching it loosely.`);
   }
 
   const backup = ensureBackup(asar, readAppVersion(asar));
 
   let cur = src;
-  for (const [, before, after] of EDITS) cur = cur.replace(before, after);
+  for (const a of anchors) cur = cur.replace(a.before, () => a.after);
 
   const ok = rewrite(asar, (header, entries, contents) => {
     const hit = entries.find((e) => e.path === TARGET);
@@ -233,8 +301,8 @@ function apply() {
   });
   if (!ok) { console.error('Patch failed.'); process.exit(1); }
 
-  const after = readTarget(asar);
-  if (detect(after) !== 'applied') {
+  const patched = readTarget(asar);
+  if (detect(patched) !== 'applied') {
     console.error('Post-check failed; restoring backup.');
     fs.copyFileSync(backup, asar);
     process.exit(1);
@@ -317,10 +385,13 @@ function diag() {
     ? `${backup} (${meta && meta.appVersion ? meta.appVersion : 'unversioned'})`
     : '(none)');
   console.log('anchors :');
-  for (const [id, before] of EDITS) {
-    let i = 0, c = 0;
-    while ((i = src.indexOf(before, i)) >= 0) { c++; i++; }
-    console.log(`  ${id.padEnd(12)} ${c}${c === 1 ? '' : '   <-- expected 1'}`);
+  // Each line reads: exact occurrences, then how the anchor resolved. A loose
+  // match means the bundle re-indented the block but is still patchable.
+  for (const a of resolveAnchors(src)) {
+    const note = a.count === 1
+      ? (a.how === 'loose' ? '   (indentation differs - loose match)' : '')
+      : '   <-- expected 1';
+    console.log(`  ${a.id.padEnd(12)} ${a.count}${note}`);
   }
 }
 
