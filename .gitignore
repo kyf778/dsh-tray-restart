@@ -5,3 +5,6 @@ node_modules/
 !app.asar
 .DS_Store
 Thumbs.db
+
+autopatch/dsh-tray-autopatch.log
+autopatch/watch-state.txt

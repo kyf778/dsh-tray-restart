@@ -102,6 +102,7 @@ node index.js apply --asar "D:\path\to\app.asar"   # 或设环境变量 DSH_ASAR
 
 | DeepSeek Harness | 结果 |
 | --- | --- |
+| **0.2.2-rc.3** | 四处锚点唯一命中，全套 63 项测试通过，补丁已实际应用并验证 |
 | **0.2.2-rc.1** | 中文词典整体缩进改为两个 tab（英文仍是一个）；补丁为此加入缩进无关回退，四处锚点唯一命中，全套测试通过 |
 | **0.2.1-rc.5** | 四处锚点唯一命中，全套测试通过（`lib/main.js` 的托盘代码与 rc.3 一致） |
 | **0.2.1-rc.3** | 四处锚点唯一命中，全套测试通过 |
@@ -109,7 +110,43 @@ node index.js apply --asar "D:\path\to\app.asar"   # 或设环境变量 DSH_ASAR
 
 ## 升级 DeepSeek Harness 之后
 
-应用升级会**整体替换** `resources/` 目录：补丁随之失效，连旧的 `app.asar.dsh-tray-restart.bak` 一起被清掉。**升级后重新跑一次 `install.cmd`（或 `node index.js apply`）即可。**
+应用升级会**整体替换** `resources/` 目录：补丁随之失效，连旧的 `app.asar.dsh-tray-restart.bak` 一起被清掉。
+
+**手动方式**：升级后重新跑一次 `install.cmd`（或 `node index.js apply`）。
+
+**自动方式（推荐）**：装一次 `autopatch/`，之后升级不再需要你操心。
+
+### 自动修复（autopatch）
+
+`autopatch/` 目录里有三个脚本，配合使用：
+
+| 文件 | 作用 |
+| --- | --- |
+| `dsh-tray-autopatch.vbs` | 启动器。在登录时启动下面两个 |
+| `dsh-tray-watch.vbs` | **看护进程**。每 90 秒比对 `app.asar` 的 size+mtime |
+| `dsh-tray-autopatch.cmd` | 修复步骤。判断状态并按需打补丁 |
+
+**它解决的是什么问题**：早先只有「登录时检查一次」的自愈，所以**升级发生在会话中途就永远等不到修复**——2026-11-14/15 那次 rc.2 → rc.3 就因此挂了 26 小时，直到用户重新登录。
+
+看护进程把这个窗口补上了：
+
+- 它记住上次成功打补丁后的 `app.asar` 指纹（`autopatch/watch-state.txt`）
+- 指纹变了说明文件被升级替换了，于是触发修复
+- **只在 DSH 关闭时动手**——`app.asar` 在应用运行期间被锁定，而且没人希望它背着你杀进程
+- 修复失败不会记录指纹，下一轮继续重试
+
+代价很小：没变化时每轮只做两次文件 stat；有变化才真正跑 `node index.js`。
+
+**安装**：把 `autopatch/dsh-tray-autopatch.vbs` 的副本（或快捷方式）放进启动文件夹（`Win+R` → `shell:startup`）。脚本用自身位置推导路径，仓库放在哪都行，不用改任何东西。
+
+**退出码约定**（`autopatch.cmd`，看护进程依赖它）：
+
+| 码 | 含义 |
+| --- | --- |
+| 0 | 已打补丁 / 刚打好 |
+| 2 | 仓库路径不对，装错了 |
+| 3 | DSH 正在运行，稍后重试 |
+| 4 | 补丁处于 partial，需人工处理，不再重试 |
 
 如果升级没有清掉备份（比如手动覆盖安装），`apply` 也会发现备份记录的版本和当前版本对不上，自动重建备份再打补丁，不会留下一个会误导 `restore` 的旧文件。
 
