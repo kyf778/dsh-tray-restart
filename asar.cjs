@@ -54,7 +54,13 @@ function readHeader(fd) {
   const pre = Buffer.alloc(16);
   fs.readSync(fd, pre, 0, 16, 0);
   const headerSize = pre.readUInt32LE(12);
-  const base = 16 + headerSize;
+  // Payload base must come from the OUTER size word [4], not from the JSON
+  // string length [12]: the header is padded to a 4-byte boundary with NULs
+  // that are NOT counted in [12]. DSH 0.2.2-rc.1 happened to have jsonLen % 4 == 0
+  // (no padding), which hid this; rc.2 has 3 pad bytes, and using 16+jsonLen
+  // shifted every entry by 3 bytes - package.json then started with ");" and
+  // Electron silently fell back to default_app.asar.
+  const base = 8 + pre.readUInt32LE(4);
   const hb = Buffer.alloc(headerSize);
   fs.readSync(fd, hb, 0, headerSize, 16);
   return {
