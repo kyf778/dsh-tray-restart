@@ -17,13 +17,20 @@
 ' Cost when nothing changed: two filesystem stats per interval.
 '
 ' Started at logon by dsh-tray-autopatch.vbs. Safe to stop at any time.
+'
+' 2026-11-19: the two probes below used WScript.Shell.Exec + StdOut.ReadAll().
+' Under the wscript GUI host that pair can return an empty string without an
+' error, so PatchApplied() was permanently False and watch-state.txt was never
+' written - the watcher spun every 90 s and did nothing, forever. Both probes
+' now run the child through a temp file with Run(..., True) and read the file,
+' which behaves the same in both hosts.
 
 Option Explicit
 
 Const WATCH_INTERVAL = 90       ' seconds between checks
 Const STARTUP_GRACE  = 45       ' let the logon burst settle first
 
-Dim sh, fso, here, repo, cmd, statePath, asarPath
+Dim sh, fso, here, repo, cmd, statePath, asarPath, tmpDir, nodeExe
 
 Set sh  = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
@@ -34,6 +41,10 @@ cmd       = fso.BuildPath(here, "dsh-tray-autopatch.cmd")
 statePath = fso.BuildPath(here, "watch-state.txt")
 asarPath  = sh.ExpandEnvironmentStrings("%LOCALAPPDATA%") & _
             "\Programs\DeepSeek Harness\resources\app.asar"
+tmpDir    = sh.ExpandEnvironmentStrings("%TEMP%")
+
+nodeExe = "C:\Program Files\nodejs\node.exe"
+If Not fso.FileExists(nodeExe) Then nodeExe = "node"
 
 If Not fso.FileExists(cmd) Then WScript.Quit 0
 If Not fso.FileExists(asarPath) Then WScript.Quit 0
@@ -42,7 +53,7 @@ If Not fso.FileExists(asarPath) Then WScript.Quit 0
 WScript.Sleep STARTUP_GRACE * 1000
 
 Do
-  Dim fp, last
+  Dim fp, last, applied, running
   fp   = Fingerprint(asarPath)
   last = ReadState()
 
@@ -52,11 +63,15 @@ Do
     '   * same as state -> nothing was replaced, nothing to do (the common path)
     '   * differs       -> the bundle was replaced; repair it while DSH is closed
     If last = "" Then
-      If PatchApplied() Then WriteState fp
+      applied = PatchApplied()
+      Log "baseline: state file empty, applied=" & CStr(applied) & " fp=" & fp
+      If applied Then WriteState fp
     ElseIf fp <> last Then
       ' Only repair with DSH down: app.asar is locked while it runs, and we do
       ' not kill a live app. The next tick retries once it exits.
-      If Not IsDshRunning() Then
+      running = IsDshRunning()
+      Log "changed: fp=" & fp & " last=" & last & " dshRunning=" & CStr(running)
+      If Not running Then
         sh.Run "cmd /c """ & cmd & """", 0, True
         ' Record the fingerprint only when the patch really is applied, so a
         ' failed repair is retried instead of being marked done.
@@ -69,6 +84,19 @@ Do
 Loop
 
 ' --- helpers -----------------------------------------------------------
+
+' One line per tick, so a watcher that has stopped doing its job can be told
+' apart from one that is working and finding nothing to do.
+Sub Log(message)
+  Dim ts
+  On Error Resume Next
+  Set ts = fso.OpenTextFile(fso.BuildPath(here, "watch-debug.log"), 8, True)
+  If Err.Number = 0 Then
+    ts.WriteLine "[" & Now & "] " & message
+    ts.Close
+  End If
+  On Error GoTo 0
+End Sub
 
 ' "<size>|<mtime>" is enough to detect a wholesale replacement.
 Function Fingerprint(p)
@@ -104,34 +132,56 @@ Sub WriteState(value)
   On Error GoTo 0
 End Sub
 
-' Ask the patch tool itself rather than guessing from file dates.
-Function PatchApplied()
-  Dim exec, out
-  PatchApplied = False
+' Run `dsh-tray-probe.cmd <mode>` to completion and return its output.
+'
+' Run(..., True) plus a temp file, not Exec().StdOut.ReadAll(): under the
+' wscript GUI host the Exec/StdOut pair can come back empty with no error, and
+' every probe then reads as False forever. The probe lives in its own .cmd so
+' this file never has to quote "C:\Program Files\nodejs\node.exe" itself.
+' The probe path sits next to this script and contains no spaces, so a single
+' pair of quotes is enough for cmd.
+Function RunCapture(mode, tag)
+  Dim outPath, ts, text, rc, prog
+  RunCapture = ""
+  prog    = fso.BuildPath(here, "dsh-tray-probe.cmd")
+  outPath = fso.BuildPath(tmpDir, "dsh-tray-watch-" & tag & ".txt")
+  If Not fso.FileExists(prog) Then Exit Function
   On Error Resume Next
-  Set exec = sh.Exec("cmd /c """"C:\Program Files\nodejs\node.exe"" """ & _
-                     repo & "\index.js"" diag 2>&1""")
+  ' The whole command needs its OWN outer pair of quotes: with a bare
+  ' `cmd /c "prog" args > out`, cmd's quote stripping eats the redirection and
+  ' the child never runs (Run returns non-zero, no output file appears). That
+  ' silently produced an empty capture - and therefore "not patched" - every
+  ' single tick.
+  rc = sh.Run("cmd /c """"" & prog & """ " & mode & " > """ & outPath & """ 2>&1""", 0, True)
   If Err.Number <> 0 Then
     Err.Clear
     Exit Function
   End If
-  out = exec.StdOut.ReadAll()
+  If fso.FileExists(outPath) Then
+    Set ts = fso.OpenTextFile(outPath, 1)
+    If Err.Number = 0 Then
+      text = ts.ReadAll()
+      ts.Close
+      RunCapture = text
+    End If
+  End If
   On Error GoTo 0
+  RunCapture = RunCapture & vbCrLf & "[exit=" & rc & "]"
+End Function
+
+' Ask the patch tool itself rather than guessing from file dates.
+Function PatchApplied()
+  Dim out
+  PatchApplied = False
+  out = RunCapture("diag", "diag")
   ' diag prints "state   : <state>" with padding; match the value, not the
   ' spacing, so a future column change cannot make this silently false.
   If InStr(out, ": applied") > 0 Then PatchApplied = True
 End Function
 
 Function IsDshRunning()
-  Dim exec, out
+  Dim out
   IsDshRunning = False
-  On Error Resume Next
-  Set exec = sh.Exec("%COMSPEC% /c tasklist /FI ""IMAGENAME eq DeepSeek Harness.exe"" /NH")
-  If Err.Number <> 0 Then
-    Err.Clear
-    Exit Function
-  End If
-  out = exec.StdOut.ReadAll()
-  On Error GoTo 0
+  out = RunCapture("running", "tasklist")
   If InStr(out, "DeepSeek Harness.exe") > 0 Then IsDshRunning = True
 End Function

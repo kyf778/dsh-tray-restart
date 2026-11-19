@@ -137,7 +137,13 @@ node index.js apply --asar "D:\path\to\app.asar"   # 或设环境变量 DSH_ASAR
 
 代价很小：没变化时每轮只做两次文件 stat；有变化才真正跑 `node index.js`。
 
-**安装**：把 `autopatch/dsh-tray-autopatch.vbs` 的副本（或快捷方式）放进启动文件夹（`Win+R` → `shell:startup`）。脚本用自身位置推导路径，仓库放在哪都行，不用改任何东西。
+**安装**：把 `autopatch/dsh-tray-autopatch.vbs` 的**快捷方式**放进启动文件夹（`Win+R` → `shell:startup`）。脚本用自身位置推导路径，仓库放在哪都行，不用改任何东西。
+
+> ⚠️ **必须是快捷方式，不能是副本。** 启动器从 `WScript.ScriptFullName` 推导仓库位置：如果被拷进启动文件夹的是 vbs 文件本身，它会以为仓库就在启动文件夹里，于是 `dsh-tray-watch.vbs` 和 `dsh-tray-autopatch.cmd` 两个配套脚本都「不存在」，两个 `If FileExists` 都落空，登录时空转一次就静默退出——看上去装了，实际一次也没跑过。快捷方式启动时 `ScriptFullName` 是仓库里的真实路径，才走得通。
+>
+> 用计划任务也可以（登录触发 + 每 15 分钟一次幂等检查），见文末「2026-11-19 加固」。
+
+**自检**：`autopatch/watch-debug.log` 每轮记一行。里面一直没有任何新增行，就说明看护进程没在跑（`Get-Process wscript` 应该是空的）。
 
 **退出码约定**（`autopatch.cmd`，看护进程依赖它）：
 
@@ -151,6 +157,26 @@ node index.js apply --asar "D:\path\to\app.asar"   # 或设环境变量 DSH_ASAR
 如果升级没有清掉备份（比如手动覆盖安装），`apply` 也会发现备份记录的版本和当前版本对不上，自动重建备份再打补丁，不会留下一个会误导 `restore` 的旧文件。
 
 因为锚点机制的存在，如果新版本的 `lib/main.js` 结构变了，脚本会安全地中止并提示你，不会写坏文件——这时到仓库提个 issue 说明版本号即可。`node index.js status` 会打印当前版本、补丁状态和备份属于哪个版本，排查时先跑它。
+
+### 2026-11-19 加固：为什么"自动修复"之前其实从没跑起来
+
+症状是「每次更新完都得手动重打」。查下来是三个叠在一起的问题，**每一个单独出现都足以让自愈静默失效**：
+
+1. **启动文件夹里放的是 vbs 副本，不是快捷方式。** 启动器从自身路径推导仓库位置，于是配套的 `dsh-tray-watch.vbs` / `dsh-tray-autopatch.cmd` 都找不到，登录时空转退出。证据：`watch-state.txt` 和日志都停在 2026-11-15，之后再无记录。
+2. **看护进程的探测在 `wscript` 宿主下恒为假。** 原来用 `WScript.Shell.Exec(...).StdOut.ReadAll()` 取 `node index.js diag` 的输出，在 GUI 宿主下会拿到空串且不报错，于是 `PatchApplied()` 永远是 False：既不会记录基线，也判不出"已修好"，看护进程纯粹在空转。
+3. **修好第 2 点之后还有一层：`cmd /c "prog" args > out` 的引号。** cmd 剥掉外层引号时会连带吃掉重定向，子进程根本没跑（`Run` 返回非 0、输出文件不存在）。整条命令必须自己再包一层引号：`cmd /c ""prog" args > out 2>&1"`。
+
+对应改动：
+
+| 文件 | 改动 |
+| --- | --- |
+| `autopatch/dsh-tray-watch.vbs` | 两个探测改走 `Run(..., True)` + 临时文件；修正外层引号；每轮往 `watch-debug.log` 记一行 |
+| `autopatch/dsh-tray-probe.cmd` | 新增。把 `"C:\Program Files\nodejs\node.exe"` 这种带空格的路径关在自己的批处理里，VBS 端不再拼引号 |
+| `index.js`（`diag`） | 已打补丁时不再把被消费掉的锚点标成 `expected 1`——那行提示每次都让人误判"又坏了" |
+| `test/probe-runcapture.vbs`、`test/probe-patchapplied.vbs` | 新增。把上面两个宿主/引号问题固化成可复现的检查 |
+| 启动方式 | 登录自启改成指向仓库的**快捷方式**；另注册计划任务 `dsh-tray-watch`（登录拉起看护进程）与 `dsh-tray-autopatch-tick`（每 15 分钟一次幂等兜底，DSH 在跑就自动放弃） |
+
+验证方式：把 `watch-state.txt` 改成一个假指纹，90 秒内 `watch-debug.log` 应出现 `changed: ... dshRunning=True`，且 `app.asar` 的 mtime 不变——说明"检测到了、但不敢在应用运行时动手"这条路径是通的。真正的修复会在你退出 DSH 后的下一轮发生。
 
 ## 测试
 
