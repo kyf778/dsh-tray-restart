@@ -378,20 +378,31 @@ function diag() {
 
   const meta = readMeta(asar);
   const backup = backupPathFor(asar);
+  const state = detect(src);
   console.log('asar    :', asar);
   console.log('version :', readAppVersion(asar) || '(unknown)');
-  console.log('state   :', detect(src));
+  console.log('state   :', state);
   console.log('backup  :', fs.existsSync(backup)
     ? `${backup} (${meta && meta.appVersion ? meta.appVersion : 'unversioned'})`
     : '(none)');
   console.log('anchors :');
-  // Each line reads: exact occurrences, then how the anchor resolved. A loose
-  // match means the bundle re-indented the block but is still patchable.
+  // Each line reads: exact occurrences of the UNPATCHED anchor, then how it
+  // resolved. On an already-patched build the anchor is supposed to be gone —
+  // it was replaced by `after` — so a zero there is health, not breakage.
+  // Only the `before` that survives patching (tray-relabel reuses its own
+  // text) keeps a count of 1. Reporting "expected 1" for the consumed ones
+  // read as "the patch is broken" every time a healthy build was inspected.
   for (const a of resolveAnchors(src)) {
-    const note = a.count === 1
-      ? (a.how === 'loose' ? '   (indentation differs - loose match)' : '')
-      : '   <-- expected 1';
+    const note = state === 'applied'
+      ? (a.count === 0 ? '   (consumed by the patch - expected on a patched build)' : '')
+      : a.count === 1
+        ? (a.how === 'loose' ? '   (indentation differs - loose match)' : '')
+        : '   <-- expected 1';
     console.log(`  ${a.id.padEnd(12)} ${a.count}${note}`);
+  }
+  if (state === 'applied') {
+    console.log('note    : patched fragments are all present; anchors listed above');
+    console.log('          are the pre-patch text and are expected to read 0.');
   }
 }
 
