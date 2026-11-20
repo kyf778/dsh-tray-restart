@@ -49,6 +49,55 @@ If Not fso.FileExists(nodeExe) Then nodeExe = "node"
 If Not fso.FileExists(cmd) Then WScript.Quit 0
 If Not fso.FileExists(asarPath) Then WScript.Quit 0
 
+' --- single instance -----------------------------------------------------
+' Until 2026-11-20 every logon started TWO watchers: the Startup shortcut
+' launched this file, and the dsh-tray-watch scheduled task launched it again.
+' Both then raced on watch-state.txt - one wrote the baseline the other never
+' read, and after an upgrade either could decide the replacement was already
+' handled and skip the repair. The duplicate had to be killed by hand twice.
+'
+' FileSystemObject has no exclusive-open, and counting matching processes
+' cannot tell "me" from "the other one" (a simultaneous pair both see two).
+' CreateFolder is the one atomic primitive it does expose: exactly one caller
+' can create a given directory. So the lock is a directory.
+'
+' Liveness is a heartbeat FILE inside it, rewritten every loop. It cannot be
+' the directory's own mtime: in VBScript Folder.DateLastModified is read-only
+' and assigning to it fails silently (verified 2026-11-20 - the lock sat at its
+' creation time for three minutes while the watcher looped happily, which would
+' have let a second instance age it out as stale after LOCK_STALE_SECONDS and
+' reintroduce the duplicate).
+Const LOCK_STALE_SECONDS = 300
+Dim lockDir, heartbeat, lockOk, lockAge
+lockDir   = fso.BuildPath(sh.ExpandEnvironmentStrings("%TEMP%"), "dsh-tray-watch.lock")
+heartbeat = fso.BuildPath(lockDir, "heartbeat")
+lockOk    = False
+
+On Error Resume Next
+fso.CreateFolder lockDir
+If Err.Number = 0 Then
+  lockOk = True
+Else
+  Err.Clear
+  ' Somebody holds it. Age it out only if the heartbeat has clearly stopped:
+  ' a live watcher rewrites it every WATCH_INTERVAL seconds.
+  lockAge = -1
+  If fso.FileExists(heartbeat) Then
+    lockAge = DateDiff("s", fso.GetFile(heartbeat).DateLastModified, Now)
+  Else
+    lockAge = DateDiff("s", fso.GetFolder(lockDir).DateLastModified, Now)
+  End If
+  If Err.Number = 0 And lockAge > LOCK_STALE_SECONDS Then
+    fso.DeleteFolder lockDir, True
+    fso.CreateFolder lockDir
+    If Err.Number = 0 Then lockOk = True
+  End If
+  Err.Clear
+End If
+On Error GoTo 0
+
+If Not lockOk Then WScript.Quit 0
+
 ' Do not compete with the logon burst (Clash, Hindsight proxy, DSH itself).
 WScript.Sleep STARTUP_GRACE * 1000
 
@@ -80,10 +129,30 @@ Do
     End If
   End If
 
+  ' Keep the single-instance lock young, so a crashed watcher's leftover lock
+  ' is aged out by the next one instead of blocking it forever.
+  RefreshLock
+
   WScript.Sleep WATCH_INTERVAL * 1000
 Loop
 
 ' --- helpers -----------------------------------------------------------
+
+' Bump the lock's heartbeat so a crashed watcher's leftover lock can be aged
+' out by the next one. The heartbeat is a file, not the directory mtime:
+' Folder.DateLastModified is read-only in VBScript and assignment fails
+' silently.
+Sub RefreshLock()
+  Dim ts
+  On Error Resume Next
+  Set ts = fso.CreateTextFile(heartbeat, True)
+  If Err.Number = 0 Then
+    ts.Write Now
+    ts.Close
+  End If
+  Err.Clear
+  On Error GoTo 0
+End Sub
 
 ' One line per tick, so a watcher that has stopped doing its job can be told
 ' apart from one that is working and finding nothing to do.

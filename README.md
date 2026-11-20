@@ -143,7 +143,12 @@ node index.js apply --asar "D:\path\to\app.asar"   # 或设环境变量 DSH_ASAR
 >
 > 用计划任务也可以（登录触发 + 每 15 分钟一次幂等检查），见文末「2026-11-19 加固」。
 
-**自检**：`autopatch/watch-debug.log` 每轮记一行。里面一直没有任何新增行，就说明看护进程没在跑（`Get-Process wscript` 应该是空的）。
+**自检**：`autopatch/watch-debug.log` 只在**有事件**时记一行（建立基线、发现指纹变化、触发修复）。没有任何新增行不能说明它没在跑——正常情况下它本来就无事可记。
+
+判断它活着看两处：
+
+- `Get-CimInstance Win32_Process -Filter "Name='wscript.exe'"` 应该有一个，命令行指向 `dsh-tray-watch.vbs`
+- `%TEMP%\dsh-tray-watch.lock\heartbeat` 的修改时间应该在一分半以内
 
 **退出码约定**（`autopatch.cmd`，看护进程依赖它）：
 
@@ -170,13 +175,40 @@ node index.js apply --asar "D:\path\to\app.asar"   # 或设环境变量 DSH_ASAR
 
 | 文件 | 改动 |
 | --- | --- |
-| `autopatch/dsh-tray-watch.vbs` | 两个探测改走 `Run(..., True)` + 临时文件；修正外层引号；每轮往 `watch-debug.log` 记一行 |
+| `autopatch/dsh-tray-watch.vbs` | 两个探测改走 `Run(..., True)` + 临时文件；修正外层引号；事件发生时往 `watch-debug.log` 记一行；2026-11-20 加单实例锁 |
 | `autopatch/dsh-tray-probe.cmd` | 新增。把 `"C:\Program Files\nodejs\node.exe"` 这种带空格的路径关在自己的批处理里，VBS 端不再拼引号 |
 | `index.js`（`diag`） | 已打补丁时不再把被消费掉的锚点标成 `expected 1`——那行提示每次都让人误判"又坏了" |
 | `test/probe-runcapture.vbs`、`test/probe-patchapplied.vbs` | 新增。把上面两个宿主/引号问题固化成可复现的检查 |
 | 启动方式 | 登录自启改成指向仓库的**快捷方式**；另注册计划任务 `dsh-tray-watch`（登录拉起看护进程）与 `dsh-tray-autopatch-tick`（每 15 分钟一次幂等兜底，DSH 在跑就自动放弃） |
 
+### 2026-11-20 加固：定时任务不许弹黑框
+
+`dsh-tray-autopatch-tick` 一开始直接把 `cmd.exe /c autopatch.cmd` 当作任务动作，而且 `LogonType=Interactive`。`cmd.exe` 无论内容多短都会先分配一个控制台，于是**每 15 分钟在你桌面上闪一个黑框**——任务本身 749 ms 就退出了，什么也没干（`rc=3`，DSH 在跑）。
+
+`Settings.Hidden = True` 解决不了这个：那个标志藏的是**任务**，不是子进程的控制台。
+
+改成任务动作指向 `autopatch/dsh-tray-tick.vbs`，由它用 `WScript.Shell.Run(..., 0, True)` 隐藏启动批处理。验证方式：手动触发任务，确认日志有新增行（说明真的跑了）且运行期间**没有任何新的 `conhost.exe`**（说明没有控制台）。
+
+> 顺带一提：看护进程（`dsh-tray-watch`，每 90 秒）本来就比这个兜底快 10 倍，而且有登录自启 + 计划任务双重保险。tick 纯属冗余兜底，作用只是「万一看护进程死了也不至于一直不修」，所以它安静就是它最大的价值。
+
 验证方式：把 `watch-state.txt` 改成一个假指纹，90 秒内 `watch-debug.log` 应出现 `changed: ... dshRunning=True`，且 `app.asar` 的 mtime 不变——说明"检测到了、但不敢在应用运行时动手"这条路径是通的。真正的修复会在你退出 DSH 后的下一轮发生。
+
+### 2026-11-20 加固（二）：单实例锁与启动渠道去重
+
+**问题**：登录时有两个渠道都在拉看护进程——启动文件夹的快捷方式，和 `dsh-tray-watch` 计划任务。于是**每次登录必然跑两个 watcher**，两天内手动清理过两次。
+
+两个实例的危害不只是浪费：它们交替读写 `watch-state.txt`，一个写下的基线另一个不知道；升级替换 `app.asar` 之后，谁最后写谁说了算，可能双双认为"已处理过"而跳过修复——自愈就在最需要它的时候哑了。
+
+**修法**：
+
+| 改动 | 说明 |
+|---|---|
+| 看护进程加单实例锁 | `%TEMP%\dsh-tray-watch.lock` 目录，靠 `CreateFolder` 的原子性抢锁；抢不到就静默退出 |
+| 心跳续期 | 锁目录里放 `heartbeat` 文件，每轮重写；超过 300 秒没续期视为崩溃遗留，由下一个实例清掉 |
+| 删除 `dsh-tray-watch` 计划任务 | 保留启动文件夹快捷方式（它拉 watcher 的同时还做一次立即检查，功能更全） |
+| tick 周期 15 分钟 → 1 小时 | 真正的兜底不需要那么勤 |
+
+**为什么心跳是文件而不是目录 mtime**：VBScript 里 `Folder.DateLastModified` 是只读的，赋值会**静默失败**。第一版就踩了这个坑——锁目录的 mtime 停在创建时刻三分钟不动，看护进程照样跑得欢，而另一个实例会在 300 秒后把它当陈旧锁抢走，双实例原样复现。改成独立心跳文件后实测正常续期（16:40:52 → 16:42:22）。
 
 ## 测试
 
