@@ -67,10 +67,25 @@ If Not fso.FileExists(asarPath) Then WScript.Quit 0
 ' creation time for three minutes while the watcher looped happily, which would
 ' have let a second instance age it out as stale after LOCK_STALE_SECONDS and
 ' reintroduce the duplicate).
+'
+' The heartbeat alone is NOT enough across a reboot (found 2026-11-23). Windows
+' restarted at 20:11:28; the lock file survived with a heartbeat from 20:09:47,
+' so at logon the new instance saw a heartbeat only ~2 minutes old, concluded
+' the old watcher was alive, and quit. Nothing else starts the watcher, so it
+' stayed dead for 2.5 hours and was only noticed by hand. That is the whole
+' failure mode: a lock can outlive the process that made it, and elapsed time
+' cannot tell "crashed a moment ago" from "the machine just came back".
+'
+' So the lock also records the owner's pid. Before trusting the heartbeat, ask
+' whether that pid is a live wscript. If it is not, the lock is a corpse -
+' delete it immediately, no waiting for a timeout. The heartbeat stays as a
+' second line of defence for the case where a pid was reused by an unrelated
+' process while the real watcher hangs.
 Const LOCK_STALE_SECONDS = 300
-Dim lockDir, heartbeat, lockOk, lockAge
+Dim lockDir, heartbeat, ownerFile, lockOk, lockAge, ownerPid, ownerAlive
 lockDir   = fso.BuildPath(sh.ExpandEnvironmentStrings("%TEMP%"), "dsh-tray-watch.lock")
 heartbeat = fso.BuildPath(lockDir, "heartbeat")
+ownerFile = fso.BuildPath(lockDir, "pid")
 lockOk    = False
 
 On Error Resume Next
@@ -79,22 +94,43 @@ If Err.Number = 0 Then
   lockOk = True
 Else
   Err.Clear
-  ' Somebody holds it. Age it out only if the heartbeat has clearly stopped:
-  ' a live watcher rewrites it every WATCH_INTERVAL seconds.
-  lockAge = -1
-  If fso.FileExists(heartbeat) Then
-    lockAge = DateDiff("s", fso.GetFile(heartbeat).DateLastModified, Now)
-  Else
-    lockAge = DateDiff("s", fso.GetFolder(lockDir).DateLastModified, Now)
-  End If
-  If Err.Number = 0 And lockAge > LOCK_STALE_SECONDS Then
+  ' Somebody (or something that used to be somebody) holds it. Two tests,
+  ' cheapest and most decisive first.
+  ownerPid   = ReadPid(ownerFile)
+  ownerAlive = PidIsWatcher(ownerPid)
+
+  If Not ownerAlive Then
+    ' The owner is gone - crashed, was killed, or the machine rebooted. Take
+    ' the lock over right away; a stale lock must never outlive its process.
     fso.DeleteFolder lockDir, True
     fso.CreateFolder lockDir
     If Err.Number = 0 Then lockOk = True
+  Else
+    ' Owner is alive. Only break in if its heartbeat has stopped, which means
+    ' it is wedged rather than working.
+    lockAge = -1
+    If fso.FileExists(heartbeat) Then
+      lockAge = DateDiff("s", fso.GetFile(heartbeat).DateLastModified, Now)
+    ElseIf Err.Number = 0 Then
+      lockAge = DateDiff("s", fso.GetFolder(lockDir).DateLastModified, Now)
+    End If
+    If Err.Number = 0 And lockAge > LOCK_STALE_SECONDS Then
+      fso.DeleteFolder lockDir, True
+      fso.CreateFolder lockDir
+      If Err.Number = 0 Then lockOk = True
+    End If
   End If
   Err.Clear
 End If
 On Error GoTo 0
+
+If lockOk Then
+  ' Record our own pid so the next candidate can tell corpse from live owner.
+  On Error Resume Next
+  WriteOwnPid ownerFile
+  Err.Clear
+  On Error GoTo 0
+End If
 
 If Not lockOk Then WScript.Quit 0
 
@@ -198,6 +234,102 @@ Sub WriteState(value)
   Set ts = fso.CreateTextFile(statePath, True)
   If Err.Number = 0 Then ts.Write value
   ts.Close
+  On Error GoTo 0
+End Sub
+
+' --- lock bookkeeping ----------------------------------------------------
+
+' Read the pid recorded in the lock, or "" if there is none / it is garbage.
+Function ReadPid(path)
+  Dim ts, text
+  ReadPid = ""
+  If Not fso.FileExists(path) Then Exit Function
+  On Error Resume Next
+  Set ts = fso.OpenTextFile(path, 1)
+  If Err.Number = 0 Then
+    text = Trim(ts.ReadAll())
+    ts.Close
+    If IsNumeric(text) Then ReadPid = text
+  End If
+  Err.Clear
+  On Error GoTo 0
+End Function
+
+' Does `pid` belong to a live wscript whose command line runs this watcher?
+'
+' The command-line match matters: without it a recycled pid belonging to some
+' unrelated wscript would look like a live owner and the lock would never be
+' reclaimed. VBScript cannot ask for its own pid, so this query is how both the
+' "who am I" and the "is the owner real" questions get answered.
+Function PidIsWatcher(pid)
+  Dim svc, items, p
+  PidIsWatcher = False
+  If pid = "" Then Exit Function
+  On Error Resume Next
+  Set svc = GetObject("winmgmts:\\.\root\cimv2")
+  If Err.Number <> 0 Then
+    Err.Clear
+    ' WMI unavailable: assume the owner is real, so we do not steal a live lock.
+    PidIsWatcher = True
+    Exit Function
+  End If
+  Set items = svc.ExecQuery("SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name='wscript.exe'")
+  If Err.Number <> 0 Then
+    Err.Clear
+    PidIsWatcher = True
+    Exit Function
+  End If
+  For Each p In items
+    If CStr(p.ProcessId) = CStr(pid) Then
+      If InStr(1, p.CommandLine, "dsh-tray-watch.vbs", 1) > 0 Then PidIsWatcher = True
+      Exit For
+    End If
+  Next
+  Err.Clear
+  On Error GoTo 0
+End Function
+
+' Stamp the lock with this watcher's pid so the next candidate can decide
+' whether the owner is alive without waiting out a timeout.
+'
+' VBScript exposes no own-pid property, so find the wscript whose command line
+' names this script and whose start time is the newest - our own process is
+' the last such one created. Raced by a simultaneous sibling this could pick
+' the wrong pid, and the consequence is only a spurious stale-lock takeover,
+' which the CreateFolder test then rejects anyway.
+Sub WriteOwnPid(path)
+  Dim svc, items, p, bestPid, bestTime, ts
+  bestPid = ""
+  bestTime = ""
+  On Error Resume Next
+  Set svc = GetObject("winmgmts:\\.\root\cimv2")
+  If Err.Number <> 0 Then
+    Err.Clear
+    Exit Sub
+  End If
+  Set items = svc.ExecQuery("SELECT ProcessId, CommandLine, CreationDate FROM Win32_Process WHERE Name='wscript.exe'")
+  If Err.Number <> 0 Then
+    Err.Clear
+    Exit Sub
+  End If
+  For Each p In items
+    If InStr(1, p.CommandLine, "dsh-tray-watch.vbs", 1) > 0 Then
+      ' CreationDate is a WMI datetime string; comparing it as a string picks
+      ' the newest correctly because the format is fixed-width and ordered.
+      If CStr(p.CreationDate) > CStr(bestTime) Then
+        bestPid = p.ProcessId
+        bestTime = p.CreationDate
+      End If
+    End If
+  Next
+  If bestPid <> "" Then
+    Set ts = fso.CreateTextFile(path, True)
+    If Err.Number = 0 Then
+      ts.Write CStr(bestPid)
+      ts.Close
+    End If
+  End If
+  Err.Clear
   On Error GoTo 0
 End Sub
 

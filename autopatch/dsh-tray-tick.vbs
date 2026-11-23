@@ -11,20 +11,32 @@
 '
 ' So this file decides BEFORE spawning anything:
 '
-'   * DSH running        -> quit 3 immediately. Nothing to repair (app.asar is
+'   * watcher not running -> start it (this is what makes the hourly task a
+'                            real recovery path, not just a repair check; see
+'                            2026-11-23 below)
+'   * DSH running         -> quit 3 immediately. Nothing to repair (app.asar is
 '                           locked while the app holds it open), and no child
 '                           process is created at all, so not even a hidden
 '                           console exists to flash.
-'   * patch already good -> quit 0, again without spawning anything
-'   * otherwise          -> run autopatch.cmd hidden (this is the only path
+'   * patch already good  -> quit 0, again without spawning anything
+'   * otherwise           -> run autopatch.cmd hidden (this is the only path
 '                           that needs a child, i.e. the moment right after a
 '                           DSH upgrade while the app is closed)
 '
-' Net effect on a normal day: this task is two filesystem stats and exits.
+' Net effect on a normal day: this task is a process query, two filesystem
+' stats, and exits.
+'
+' 2026-11-23: the machine rebooted at 20:11 with a lock file left over from
+' 20:09. At logon the fresh watcher saw a heartbeat under the 300 s stale
+' threshold, decided the previous watcher was still alive, and quit - so the
+' watcher stayed dead for 2.5 hours and nothing else was going to start it.
+' The pid check in dsh-tray-watch.vbs fixes the wrong decision; starting the
+' watcher here fixes the "nothing else will start it" half, which is why this
+' task is no longer only a repair check.
 
 Option Explicit
 
-Dim sh, fso, here, cmdPath, repo, asarPath, rc
+Dim sh, fso, here, cmdPath, repo, asarPath, rc, watchPath
 
 Set sh  = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
@@ -33,11 +45,26 @@ here    = fso.GetParentFolderName(WScript.ScriptFullName)
 cmdPath = fso.BuildPath(here, "dsh-tray-autopatch.cmd")
 repo    = fso.GetParentFolderName(here)
 
+watchPath = fso.BuildPath(here, "dsh-tray-watch.vbs")
+
 asarPath = sh.ExpandEnvironmentStrings("%LOCALAPPDATA%") & _
            "\Programs\DeepSeek Harness\resources\app.asar"
 
 If Not fso.FileExists(cmdPath) Then WScript.Quit 2
 If Not fso.FileExists(asarPath) Then WScript.Quit 2
+
+' --- 0. is the watcher alive? if not, start it ---------------------------
+' Checked first and unconditionally: a dead watcher means no auto-heal at all,
+' and DSH running does not make that any less true. Starting it is invisible
+' (wscript, hidden) so it costs the user nothing.
+If fso.FileExists(watchPath) Then
+  If Not WatcherRunning() Then
+    On Error Resume Next
+    sh.Run "wscript.exe //nologo """ & watchPath & """", 0, False
+    Err.Clear
+    On Error GoTo 0
+  End If
+End If
 
 ' --- 1. a running app cannot be patched: exit before creating any child ----
 If IsDshRunning() Then WScript.Quit 3
@@ -59,6 +86,33 @@ On Error GoTo 0
 WScript.Quit rc
 
 ' --- helpers -------------------------------------------------------------
+
+' Is a wscript running this watcher? Same WMI query dsh-tray-watch.vbs uses
+' for its pid check, and for the same reason: querying the process table
+' spawns nothing, whereas tasklist needs a cmd child of its own.
+Function WatcherRunning()
+  Dim svc, items, p
+  WatcherRunning = False
+  On Error Resume Next
+  Set svc = GetObject("winmgmts:\\.\root\cimv2")
+  If Err.Number <> 0 Then
+    Err.Clear
+    Exit Function
+  End If
+  Set items = svc.ExecQuery("SELECT CommandLine FROM Win32_Process WHERE Name='wscript.exe'")
+  If Err.Number <> 0 Then
+    Err.Clear
+    Exit Function
+  End If
+  For Each p In items
+    If InStr(1, p.CommandLine, "dsh-tray-watch.vbs", 1) > 0 Then
+      WatcherRunning = True
+      Exit For
+    End If
+  Next
+  Err.Clear
+  On Error GoTo 0
+End Function
 
 ' Run a command to completion and return its merged output.
 ' Run(..., True) + a temp file, because Exec().StdOut.ReadAll() can come back
