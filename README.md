@@ -112,13 +112,22 @@ node index.js apply --asar "D:\path\to\app.asar"   # 或设环境变量 DSH_ASAR
 
 应用升级会**整体替换** `resources/` 目录：补丁随之失效，连旧的 `app.asar.dsh-tray-restart.bak` 一起被清掉。
 
-**手动方式**：升级后重新跑一次 `install.cmd`（或 `node index.js apply`）。
+**当前选择：手动**。升级后重新跑一次 `install.cmd`（或 `node index.js apply`）。等 DSH 完全退出再跑，运行期间 `app.asar` 被锁住。
 
-**自动方式（推荐）**：装一次 `autopatch/`，之后升级不再需要你操心。
+```bat
+node index.js status    :: 先看现在是什么状态
+install.cmd             :: 需要时会先请 DSH 退出，打完再问要不要拉起来
+```
 
-### 自动修复（autopatch）
+> **2026-11-23：自动修复已停用。** 用户要求去掉常驻后台进程，所以 Startup 自启、`dsh-tray-watch` 与 `dsh-tray-autopatch-tick` 计划任务都已移除，`autopatch/` 下的脚本全部移进 `autopatch/disabled/` 存档（连同启动快捷方式的备份）。下面这节保留原样，是这套机制的设计说明；想重新启用就照它的「安装」步骤做，脚本都在 `disabled/` 里。
+>
+> 停用后**没有常驻进程**，代价只是升级后要手动补一次。
 
-`autopatch/` 目录里有三个脚本，配合使用：
+### 自动修复（autopatch）—— 已停用，设计说明保留
+
+> 脚本已移入 `autopatch/disabled/`。以下内容描述它原本如何工作、为什么那样设计，供重新启用时参考。
+
+`autopatch/` 目录里原本有三个脚本，配合使用：
 
 | 文件 | 作用 |
 | --- | --- |
