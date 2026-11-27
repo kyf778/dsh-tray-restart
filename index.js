@@ -49,23 +49,88 @@ function findAsar(argv = process.argv) {
       console.error('No such file:', cli);
       process.exit(1);
     }
+    // A directory is an unpacked install, not an archive - let locateTarget
+    // hand it to the dir path rather than trying to read it as a file.
+    if (isDir(cli)) return null;
     return cli;
   }
-  if (process.env.DSH_ASAR) return process.env.DSH_ASAR;
-  const candidates = [];
-  if (process.platform === 'win32') {
-    const base = process.env.LOCALAPPDATA
-      ? path.join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness', 'resources', 'app.asar')
-      : null;
-    if (base) candidates.push(base);
-    candidates.push('C:\\Users\\' + (process.env.USERNAME || '') + '\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\app.asar');
-  } else if (process.platform === 'darwin') {
-    candidates.push('/Applications/DeepSeek Harness.app/Contents/Resources/app.asar');
-  } else {
-    candidates.push('/opt/DeepSeek Harness/resources/app.asar');
+  if (process.env.DSH_ASAR) {
+    if (isDir(process.env.DSH_ASAR)) return null;
+    return process.env.DSH_ASAR;
   }
-  for (const c of candidates) if (c && fs.existsSync(c)) return c;
+  for (const c of asarCandidates()) if (c && fs.existsSync(c)) return c;
   return null;
+}
+
+function isDir(p) {
+  try { return fs.statSync(p).isDirectory(); } catch { return false; }
+}
+
+/** The standard app.asar locations, in probe order. */
+function asarCandidates() {
+  const out = [];
+  if (process.platform === 'win32') {
+    if (process.env.LOCALAPPDATA) {
+      out.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness', 'resources', 'app.asar'));
+    }
+    out.push('C:\\Users\\' + (process.env.USERNAME || '') + '\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\app.asar');
+  } else if (process.platform === 'darwin') {
+    out.push('/Applications/DeepSeek Harness.app/Contents/Resources/app.asar');
+  } else {
+    out.push('/opt/DeepSeek Harness/resources/app.asar');
+  }
+  return out;
+}
+
+/**
+ * An unpacked install: `resources/app/lib/main.js` instead of a packed asar.
+ *
+ * This layout appears when something extracts the archive in place (the
+ * `dsh-purge` community bundle does exactly that, renaming the original to
+ * `app.asar.purge-disabled` and unpacking `app/`). Electron only reads
+ * `resources/app` when `app.asar` is absent, so the directory is the live copy
+ * and the archive beside it is dead weight. `resources/app.asar.unpacked`
+ * alone is NOT this case - that directory accompanies a working asar.
+ *
+ * The target file is patched in place, so the "backup" here is a copy of
+ * lib/main.js itself, not of an archive.
+ */
+function findUnpackedApp(argv = process.argv) {
+  const overridden = asarOverride(argv)
+  if (overridden !== undefined) {
+    // An explicit --asar may also point at an unpacked app directory.
+    return overridden && fs.existsSync(path.join(overridden, 'lib', 'main.js')) ? overridden : null
+  }
+  if (process.env.DSH_ASAR) {
+    const p = process.env.DSH_ASAR
+    return fs.existsSync(path.join(p, 'lib', 'main.js')) ? p : null
+  }
+  const bases = []
+  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+    bases.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness', 'resources', 'app'))
+  }
+  if (process.platform === 'win32') {
+    bases.push('C:\\Users\\' + (process.env.USERNAME || '') + '\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\app')
+  }
+  for (const b of bases) {
+    if (b && fs.existsSync(path.join(b, 'lib', 'main.js'))) return b
+  }
+  return null
+}
+
+/**
+ * Resolve what to operate on: `{kind:'asar', path}` or `{kind:'dir', path}`.
+ *
+ * A packed asar wins when both exist, because that is what Electron actually
+ * loads in that configuration - resources/app is ignored while app.asar is
+ * present. Returns null when neither is usable.
+ */
+function locateTarget(argv = process.argv) {
+  const asar = findAsar(argv)
+  if (asar) return { kind: 'asar', path: asar }
+  const dir = findUnpackedApp(argv)
+  if (dir) return { kind: 'dir', path: dir }
+  return null
 }
 
 function backupPathFor(asar) {
@@ -91,6 +156,82 @@ function readTarget(asarPath) {
 
 function sha256File(p) {
   return crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+}
+
+// --- target abstraction ---------------------------------------------------
+//
+// Two shapes have to be supported since 2026-11-27:
+//
+//   asar  resources/app.asar            - the normal packaged install
+//   dir   resources/app/lib/main.js     - an unpacked install (dsh-purge
+//                                          extracts the archive and renames the
+//                                          original to app.asar.purge-disabled)
+//
+// Everything above this line deals in archive offsets; everything below works
+// on "read the text / write the text / where is the backup" so the commands do
+// not care which shape they got.
+
+/** Read the target file's text for either shape. Null when it is absent. */
+function readTargetText(target) {
+  if (target.kind === 'asar') return readTarget(target.path);
+  try {
+    return fs.readFileSync(path.join(target.path, TARGET), 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+/** Write the target file's text for either shape. */
+function writeTargetText(target, text) {
+  if (target.kind === 'asar') {
+    const ok = rewrite(target.path, (header, entries, contents) => {
+      const hit = entries.find((e) => e.path === TARGET);
+      if (!hit) throw new Error(`${TARGET} vanished mid-write`);
+      contents.set(hit.node, Buffer.from(text, 'utf8'));
+    });
+    return ok;
+  }
+  const file = path.join(target.path, TARGET);
+  const tmp = file + '.dsh-tray-restart.tmp';
+  fs.writeFileSync(tmp, text, 'utf8');
+  fs.renameSync(tmp, file);
+  return true;
+}
+
+/** The app version, preferring the manifest next to the target. */
+function readVersion(target) {
+  if (target.kind === 'asar') return readAppVersion(target.path);
+  try {
+    const txt = fs.readFileSync(path.join(target.path, 'package.json'), 'utf8').replace(/^\uFEFF/, '');
+    const m = /"version"\s*:\s*"([^"]+)"/.exec(txt);
+    return m ? m[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Where the pristine copy lives.
+ *
+ * For an asar that is the archive beside it; for an unpacked install it is the
+ * single file being edited. `restore` is therefore a one-file copy in the
+ * latter case, which is also why `verify` (which re-hashes every packed entry)
+ * has no meaning there.
+ */
+function backupPathForTarget(target) {
+  return target.kind === 'asar'
+    ? target.path + '.dsh-tray-restart.bak'
+    : path.join(target.path, TARGET + '.dsh-tray-restart.bak');
+}
+
+function metaPathForTarget(target) {
+  return target.kind === 'asar'
+    ? target.path + '.dsh-tray-restart.json'
+    : path.join(target.path, TARGET + '.dsh-tray-restart.json');
+}
+
+function targetFileOf(target) {
+  return target.kind === 'asar' ? target.path : path.join(target.path, TARGET);
 }
 
 /**
@@ -133,6 +274,64 @@ function readMeta(asar) {
 
 function writeMeta(asar, meta) {
   fs.writeFileSync(metaPathFor(asar), JSON.stringify(meta, null, 2) + '\n', 'utf8');
+}
+
+/** Shape-aware variants of the metadata helpers above. */
+function readMetaFor(target) {
+  try {
+    return JSON.parse(fs.readFileSync(metaPathForTarget(target), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function writeMetaFor(target, meta) {
+  fs.writeFileSync(metaPathForTarget(target), JSON.stringify(meta, null, 2) + '\n', 'utf8');
+}
+
+/**
+ * Ensure the backup is a pristine copy of the CURRENT build, for either shape.
+ *
+ * An app update replaces the app files wholesale but leaves the old backup
+ * behind. Trusting that stale file would make `restore` silently downgrade the
+ * app to the previous release, so a backup recorded for a different version is
+ * thrown away and re-created. A backup with no metadata is accepted only when
+ * it is byte-identical to the current target (the pre-metadata layout).
+ */
+function ensureBackupFor(target, appVersion) {
+  const backup = backupPathForTarget(target);
+  const file = targetFileOf(target);
+  const meta = readMetaFor(target);
+
+  if (fs.existsSync(backup)) {
+    const recorded = meta && meta.appVersion ? meta.appVersion : null;
+    const sameBuild = recorded
+      ? recorded === appVersion
+      : appVersion !== null && sha256File(backup) === sha256File(file);
+    if (sameBuild) {
+      if (!meta) {
+        writeMetaFor(target, {
+          appVersion,
+          backupSha256: sha256File(backup),
+          createdAt: new Date().toISOString(),
+        });
+      }
+      console.log(`Backup already exists for ${appVersion || 'this build'} (keeping it):`, backup);
+      return backup;
+    }
+    console.log(`Backup belongs to ${recorded || 'an unknown build'}, but the app is now ${appVersion || 'unknown'} — re-creating it.`);
+    fs.rmSync(backup, { force: true });
+    fs.rmSync(metaPathForTarget(target), { force: true });
+  }
+
+  fs.copyFileSync(file, backup);
+  writeMetaFor(target, {
+    appVersion: appVersion || null,
+    backupSha256: sha256File(backup),
+    createdAt: new Date().toISOString(),
+  });
+  console.log(`Backup for ${appVersion || 'current build'}:`, backup);
+  return backup;
 }
 
 /**
@@ -258,14 +457,15 @@ function detect(src) {
 }
 
 function apply() {
-  const asar = findAsar();
-  if (!asar) {
-    console.error('Could not find app.asar. Set DSH_ASAR=<full path to app.asar>.');
+  const target = locateTarget();
+  if (!target) {
+    console.error('Could not find app.asar or an unpacked resources/app.');
+    console.error('Set DSH_ASAR=<path to app.asar or to resources/app>.');
     process.exit(1);
   }
-  const src = readTarget(asar);
+  const src = readTargetText(target);
   if (src === null) {
-    console.error(`Could not find ${TARGET} inside ${asar}.`);
+    console.error(`Could not find ${TARGET} in ${target.path}.`);
     process.exit(1);
   }
 
@@ -289,39 +489,34 @@ function apply() {
     if (a.how === 'loose') console.log(`Anchor "${a.id}": indentation differs from the recorded form; matching it loosely.`);
   }
 
-  const backup = ensureBackup(asar, readAppVersion(asar));
+  const backup = ensureBackupFor(target, readVersion(target));
 
   let cur = src;
   for (const a of anchors) cur = cur.replace(a.before, () => a.after);
 
-  const ok = rewrite(asar, (header, entries, contents) => {
-    const hit = entries.find((e) => e.path === TARGET);
-    if (!hit) throw new Error(`${TARGET} vanished mid-write`);
-    contents.set(hit.node, Buffer.from(cur, 'utf8'));
-  });
-  if (!ok) { console.error('Patch failed.'); process.exit(1); }
+  if (!writeTargetText(target, cur)) { console.error('Patch failed.'); process.exit(1); }
 
-  const patched = readTarget(asar);
+  const patched = readTargetText(target);
   if (detect(patched) !== 'applied') {
     console.error('Post-check failed; restoring backup.');
-    fs.copyFileSync(backup, asar);
+    fs.copyFileSync(backup, targetFileOf(target));
     process.exit(1);
   }
-  console.log(`Patched ${TARGET} in ${asar}`);
+  console.log(`Patched ${TARGET} in ${target.path}`);
   console.log('Restart DeepSeek Harness for the new tray entry to appear.');
 }
 
 function restore(force = false) {
-  const asar = findAsar();
-  if (!asar) { console.error('Could not find app.asar.'); process.exit(1); }
-  const backup = backupPathFor(asar);
+  const target = locateTarget();
+  if (!target) { console.error('Could not find app.asar or an unpacked resources/app.'); process.exit(1); }
+  const backup = backupPathForTarget(target);
   if (!fs.existsSync(backup)) {
     console.error('No backup found at', backup);
     process.exit(1);
   }
 
-  const meta = readMeta(asar);
-  const current = readAppVersion(asar);
+  const meta = readMetaFor(target);
+  const current = readVersion(target);
   if (meta && meta.appVersion && current && meta.appVersion !== current) {
     if (!force) {
       console.error(`The backup is from ${meta.appVersion}, but the installed app is ${current}.`);
@@ -336,23 +531,24 @@ function restore(force = false) {
     process.exit(1);
   }
 
-  fs.copyFileSync(backup, asar);
-  console.log('Restored original app.asar from', backup);
+  fs.copyFileSync(backup, targetFileOf(target));
+  console.log('Restored original', TARGET, 'from', backup);
   console.log('Restart DeepSeek Harness.');
 }
 
 function status() {
-  const asar = findAsar();
-  if (!asar) { console.error('Could not find app.asar.'); process.exit(1); }
-  const src = readTarget(asar);
-  if (src === null) { console.error(`No ${TARGET} inside ${asar}.`); process.exit(1); }
+  const target = locateTarget();
+  if (!target) { console.error('Could not find app.asar or an unpacked resources/app.'); process.exit(1); }
+  const src = readTargetText(target);
+  if (src === null) { console.error(`No ${TARGET} in ${target.path}.`); process.exit(1); }
   const state = detect(src);
-  const backup = backupPathFor(asar);
-  const meta = readMeta(asar);
+  const backup = backupPathForTarget(target);
+  const meta = readMetaFor(target);
   const hasBackup = fs.existsSync(backup);
-  console.log('asar   :', asar);
-  console.log('version:', readAppVersion(asar) || '(unknown)');
-  console.log('target :', TARGET);
+  console.log('layout :', target.kind === 'asar' ? 'packed (app.asar)' : 'unpacked (resources/app)');
+  console.log('target :', target.path);
+  console.log('version:', readVersion(target) || '(unknown)');
+  console.log('file   :', TARGET);
   console.log('state  :', state);
   console.log('backup :', hasBackup
     ? backup + (meta && meta.appVersion ? ` (${meta.appVersion})` : '')
@@ -365,22 +561,17 @@ function status() {
  * anchor occurs (exactly 1 is required). Meant to be pasted into an issue.
  */
 function diag() {
-  const asar = findAsar();
-  if (!asar) { console.error('Could not find app.asar.'); process.exit(1); }
-  const fd = fs.openSync(asar, 'r');
-  let src;
-  try {
-    const { header, base } = readHeader(fd);
-    const hit = walk(header.files, '').find((e) => e.path === TARGET);
-    if (!hit) { console.error(`No ${TARGET} inside ${asar}.`); process.exit(1); }
-    src = readEntry(fd, base, hit.node).toString('utf8');
-  } finally { fs.closeSync(fd); }
+  const target = locateTarget();
+  if (!target) { console.error('Could not find app.asar or an unpacked resources/app.'); process.exit(1); }
+  const src = readTargetText(target);
+  if (src === null) { console.error(`No ${TARGET} in ${target.path}.`); process.exit(1); }
 
-  const meta = readMeta(asar);
-  const backup = backupPathFor(asar);
+  const meta = readMetaFor(target);
+  const backup = backupPathForTarget(target);
   const state = detect(src);
-  console.log('asar    :', asar);
-  console.log('version :', readAppVersion(asar) || '(unknown)');
+  console.log('layout  :', target.kind === 'asar' ? 'packed (app.asar)' : 'unpacked (resources/app)');
+  console.log('target  :', target.path);
+  console.log('version :', readVersion(target) || '(unknown)');
   console.log('state   :', state);
   console.log('backup  :', fs.existsSync(backup)
     ? `${backup} (${meta && meta.appVersion ? meta.appVersion : 'unversioned'})`
@@ -408,9 +599,16 @@ function diag() {
 
 /** Re-derive integrity for every packed entry and compare with the header. */
 function verify() {
-  const asar = findAsar();
-  if (!asar) { console.error('Could not find app.asar.'); process.exit(1); }
-  const fd = fs.openSync(asar, 'r');
+  const target = locateTarget();
+  if (!target) { console.error('Could not find app.asar or an unpacked resources/app.'); process.exit(1); }
+  if (target.kind !== 'asar') {
+    // Nothing to re-hash: an unpacked install has no archive header to lie.
+    console.log('verify: unpacked install, no archive integrity to check');
+    console.log(`target: ${targetFileOf(target)}`);
+    console.log('OK');
+    return;
+  }
+  const fd = fs.openSync(target.path, 'r');
   let bad = 0, n = 0;
   try {
     const { header, base } = readHeader(fd);

@@ -119,6 +119,28 @@ node index.js status    :: 先看现在是什么状态
 install.cmd             :: 需要时会先请 DSH 退出，打完再问要不要拉起来
 ```
 
+### 两种安装形态都支持
+
+从 2026-11-27 起，工具同时认两种布局：
+
+| 布局 | 目标 | 说明 |
+|---|---|---|
+| packed | `resources/app.asar` | 官方安装的常态 |
+| unpacked | `resources/app/lib/main.js` | 归档被就地展开时；`dsh-purge` 就会这么做，把原文件改名成 `app.asar.purge-disabled` 再解出 `app/` |
+
+两者都在时**优先 packed**——因为 Electron 只在 `app.asar` 不存在时才读 `resources/app`，所以归档才是活的。
+
+`status` / `diag` 的第一行会打印 `layout`，一眼能看出当前是哪种：
+
+```
+layout : unpacked (resources/app)
+target : C:\Users\69498\AppData\Local\Programs\DeepSeek Harness\resources\app
+version: 0.2.2-rc.5
+state  : applied
+```
+
+差别只在于备份什么：packed 备份整个 `app.asar`，unpacked 只备份 `lib/main.js` 那一个文件。`verify` 在 unpacked 下没有归档头可校验，会直接说明并跳过。
+
 > **2026-11-23：自动修复已停用。** 用户要求去掉常驻后台进程，所以 Startup 自启、`dsh-tray-watch` 与 `dsh-tray-autopatch-tick` 计划任务都已移除，`autopatch/` 下的脚本全部移进 `autopatch/disabled/` 存档（连同启动快捷方式的备份）。下面这节保留原样，是这套机制的设计说明；想重新启用就照它的「安装」步骤做，脚本都在 `disabled/` 里。
 >
 > 停用后**没有常驻进程**，代价只是升级后要手动补一次。
