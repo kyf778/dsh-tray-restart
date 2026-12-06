@@ -1,7 +1,7 @@
 {
   "name": "dsh-tray-restart",
   "version": "1.0.0",
-  "description": "Add a \"Restart DeepSeek Harness\" entry to the Windows system tray menu of the DeepSeek Harness desktop app.",
+  "description": "Add \"Restart\" and \"Night watch: shut down when idle\" entries to the Windows system tray menu of the DeepSeek Harness desktop app.",
   "private": true,
   "type": "commonjs",
   "license": "MIT",
@@ -19,7 +19,12 @@
     "index.js",
     "asar.cjs",
     "patch-def.cjs",
+    "nightwatch.ps1",
+    "nightwatch-start.cmd",
+    "nightwatch-status.cmd",
+    "nightwatch-cancel.cmd",
     "README.md",
+    "README.en.md",
     "LICENSE"
   ],
   "engines": {

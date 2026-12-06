@@ -24,6 +24,67 @@ Quit DeepSeek Harness
 The wording, grouping and separator match the app's own other menus (the Restart entry
 reuses the app's own restart path rather than implementing a separate one).
 
+## Bundled extra: night watch (shut down when idle)
+
+The tray menu also gains a **Night watch: shut down when idle** entry:
+
+```
+Open DeepSeek Harness
+Restart DeepSeek Harness
+Night watch: shut down when idle
+────────────
+Quit DeepSeek Harness
+```
+
+Clicking it starts `nightwatch.ps1` from the same directory. That is a **one-shot** babysitter
+for the "leave a few long tasks running overnight, shut the PC down when they finish, and go
+to sleep" case:
+
+- every DSH session transcript has been quiet for **5 minutes** and no tool call is running
+  → treated as finished
+- the keyboard and mouse have also been untouched for **15 minutes** → treated as "the user
+  really left"
+- both hold → `shutdown /s /f /t 120`, leaving a **2 minute** window to change your mind
+- after **8 hours** without idleness it gives up and does **not** shut down
+- registers no scheduled task, writes no registry key, adds no startup item — nothing
+  survives the shutdown, so the next boot is untouched
+
+"Finished" is decided from the last write time of the session transcripts
+(`~/.dsh/sessions/**/session.v4.jsonl*`, rewritten on every model step and every tool result),
+not from whether a child process exists. That child only lives while a tool call is actually
+executing, so using it as the signal would mistake a live session for an idle one.
+
+You can skip the menu and double-click the three `.cmd` files instead:
+
+| File | Purpose |
+| --- | --- |
+| `nightwatch-start.cmd` | start the watch |
+| `nightwatch-status.cmd` | print the current verdict (busy / idle) |
+| `nightwatch-cancel.cmd` | stop the watch and abort a shutdown countdown |
+
+`nightwatch.ps1` accepts these switches; the defaults produce the behaviour above:
+
+```powershell
+-QuietMinutes 5        # how long sessions must be quiet to count as finished
+-UserIdleMinutes 15    # how long the user must be away
+-Grace 120             # countdown before shutdown, in seconds
+-MaxHours 8            # give up (without shutting down) after this long
+-DryRun                # log the decision only, never shut down
+-Status                # print one verdict and exit
+-Cancel                # stop a running watch
+```
+
+The script is looked up in this order, first existing wins; set `DSH_NIGHTWATCH_SCRIPT` to
+point somewhere else:
+
+1. `$env:DSH_NIGHTWATCH_SCRIPT`
+2. `%USERPROFILE%\Documents\deepseek-harness\default-workspace\dsh-tray-restart\nightwatch.ps1`
+3. `%USERPROFILE%\Documents\deepseek-harness\default-workspace\nightwatch.ps1`
+4. `%USERPROFILE%\nightwatch.ps1`
+
+If no script is found the click does not fail silently: a "Night watch not started"
+notification explains why.
+
 ## Why this isn't an ordinary plugin
 
 DSH's plugin system (`cordis.patch.yml`) can only compose **backend services**, whereas the

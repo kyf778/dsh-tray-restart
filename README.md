@@ -23,6 +23,57 @@
 
 用词、分组、分隔线都跟应用自身其他菜单保持一致（「重启」这项复用了应用自身的重启路径，不是另起一套）。
 
+## 附带的一项：守夜（空闲后关机）
+
+托盘菜单里还会多一项 **守夜：空闲后关机**：
+
+```
+打开 DeepSeek Harness
+重启 DeepSeek Harness
+守夜：空闲后关机
+────────────
+退出 DeepSeek Harness
+```
+
+点它会启动同目录下的 `nightwatch.ps1`。那是个**一次性**的看护进程，用于「挂着几个长任务，跑完自己关机，人先去睡」这种场景：
+
+- 所有 DSH 会话的 transcript 静默满 **5 分钟**，且没有工具调用在跑 → 判定跑完了
+- 同时要求键盘鼠标已 **15 分钟**没动 → 确认人真的走了
+- 两个条件都满足，执行 `shutdown /s /f /t 120`，留下 **2 分钟**反悔窗口
+- **8 小时**还没等到空闲就放弃，**不关机**
+- 不注册计划任务、不写注册表、不加启动项 —— 关机后什么都不留，下次开机不受影响
+
+判定「跑完了」看的是会话 transcript 的最后写入时间（`~/.dsh/sessions/**/session.v4.jsonl*`，每个模型步骤和每次工具结果都会重写它），而不是子进程是否存在 —— 后者在两次模型步骤之间本来就不存在，用它判定会把活跃会话误当成空闲。
+
+不想用菜单也可以直接双击仓库里的三个 `.cmd`：
+
+| 文件 | 作用 |
+| --- | --- |
+| `nightwatch-start.cmd` | 开始守夜 |
+| `nightwatch-status.cmd` | 看当前判定（忙碌 / 空闲） |
+| `nightwatch-cancel.cmd` | 取消守夜并中止关机倒计时 |
+
+`nightwatch.ps1` 支持这些参数，默认值即上面的行为：
+
+```powershell
+-QuietMinutes 5        # 会话静默多久算跑完
+-UserIdleMinutes 15    # 键鼠空闲多久算人走了
+-Grace 120             # 关机前的反悔窗口（秒）
+-MaxHours 8            # 最长守候，超时放弃且不关机
+-DryRun                # 只记日志，不真的关机
+-Status                # 打印一次判定结果就退出
+-Cancel                # 停止正在运行的守夜
+```
+
+脚本按下面的顺序查找，第一个存在的生效；想放别处就用 `DSH_NIGHTWATCH_SCRIPT` 环境变量指定：
+
+1. `$env:DSH_NIGHTWATCH_SCRIPT`
+2. `%USERPROFILE%\Documents\deepseek-harness\default-workspace\dsh-tray-restart\nightwatch.ps1`
+3. `%USERPROFILE%\Documents\deepseek-harness\default-workspace\nightwatch.ps1`
+4. `%USERPROFILE%\nightwatch.ps1`
+
+找不到脚本时不会静默失败，会弹一条「Night watch not started」通知说明原因。
+
 ## 为什么不是一个普通插件
 
 DSH 的插件系统（`cordis.patch.yml`）只能组合**后端服务**，而托盘图标是 Electron **主进程**里的 `DesktopTray` 类创建的，插件 API 够不到它。所以这里只能直接改主进程文件。
@@ -134,7 +185,7 @@ install.cmd             :: 需要时会先请 DSH 退出，打完再问要不要
 
 ```
 layout : unpacked (resources/app)
-target : C:\Users\69498\AppData\Local\Programs\DeepSeek Harness\resources\app
+target : C:\Users\<you>\AppData\Local\Programs\DeepSeek Harness\resources\app
 version: 0.2.2-rc.5
 state  : applied
 ```
